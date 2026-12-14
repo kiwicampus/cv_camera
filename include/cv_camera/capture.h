@@ -4,6 +4,7 @@
 #define CV_CAMERA_CAPTURE_H
 
 #include <deque>
+#include <optional>
 #include <string>
 #include "cv_camera/exception.h"
 
@@ -27,6 +28,8 @@
 #include "utils/console.hpp"
 #include "utils/parameters.hpp"
 #include "utils/string_utils.hpp"
+
+#include "shm_ros/publisher.hpp"
 
 using std::placeholders::_1;
 using std::placeholders::_2;
@@ -192,6 +195,11 @@ public:
    *
    */
   void publish(sensor_msgs::msg::Image::UniquePtr msg);
+
+  /**
+   * @brief true while the rectified image has a DDS or shm subscriber
+   */
+  bool rectHasSubscribers() const;
 
   /**
    * @brief accessor of CameraInfo.
@@ -586,6 +594,19 @@ private:
    * @brief Final publisher for camera info messages
    */
   rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr m_pub_camera_info_ptr;
+  /**
+   * @brief shm_ros writers for the raw and rectified streams, announced on "<topic>_shm".
+   * The segment is created on the first write, so an unused writer costs only its DDS publisher.
+   */
+  std::optional<shm_ros::ImagePublisher> shm_image_pub_;
+  std::optional<shm_ros::ImagePublisher> shm_rect_image_pub_;
+
+  /**
+   * @brief writes msg into the shm segment of writer and announces it, if anyone listens.
+   */
+  static void publishShm(std::optional<shm_ros::ImagePublisher> &writer, const sensor_msgs::msg::Image &msg);
+  void publishShm(std::optional<shm_ros::ImagePublisher> &writer, const cv::Mat &image,
+                  const std_msgs::msg::Header &header);
 
 };
 

@@ -320,7 +320,8 @@ void Driver::proceed()
     }
     else
     {
-      if (always_rectify_ || (rectify_ && undistort_img_req_bool_))
+      // Skip the remap while nobody reads image_rect (getUndistortedImageMsgPtr rectifies on demand)
+      if ((always_rectify_ || (rectify_ && undistort_img_req_bool_)) && camera_->rectHasSubscribers())
         camera_->rectify();
     }
   }

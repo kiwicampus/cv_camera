@@ -54,6 +54,9 @@ Capture::Capture(rclcpp::Node::SharedPtr node, const std::string &img_topic_name
         node->create_publisher<sensor_msgs::msg::Image>(rect_img_topic_name_, rclcpp::QoS(rclcpp::SensorDataQoS()));
     m_pub_camera_info_ptr = node->create_publisher<sensor_msgs::msg::CameraInfo>(cam_info_topic_name_,
                                                                                  rclcpp::QoS(rclcpp::SensorDataQoS()));
+    // Kiwi: the same frames through shm_ros shared memory, announced on "<topic>_shm"
+    shm_image_pub_.emplace(*node, img_topic_name_ + "_shm", rclcpp::QoS(rclcpp::SensorDataQoS()));
+    shm_rect_image_pub_.emplace(*node, rect_img_topic_name_ + "_shm", rclcpp::QoS(rclcpp::SensorDataQoS()));
     node_->get_parameter_or("capture_delay", dur, dur);
     this->capture_delay_ = rclcpp::Duration(dur, 0.0);
 }
@@ -380,19 +383,6 @@ bool Capture::capture(bool flip_vertical, bool flip_horizontal)
     // Our custom made exposure set depending on ROI
     if (roi_exposure_) custom_roi_exposure(bridge_.image);
 
-    sensor_msgs::msg::Image::UniquePtr msg(new sensor_msgs::msg::Image());
-
-    // Pack the OpenCV image into the ROS image.
-    timestamp_ = node_->now();
-    msg->header.stamp = timestamp_;
-    msg->header.frame_id = frame_id_;
-    msg->height = bridge_.image.rows;
-    msg->width = bridge_.image.cols;
-    msg->encoding = mat_type2encoding(bridge_.image.type());
-    msg->is_bigendian = false;
-    msg->step = static_cast<sensor_msgs::msg::Image::_step_type>(bridge_.image.step);
-    msg->data.assign(bridge_.image.datastart, bridge_.image.dataend);
-
     // Dont publish image if empty
     if (bridge_.image.empty())
     {
@@ -400,8 +390,26 @@ bool Capture::capture(bool flip_vertical, bool flip_horizontal)
         return false;
     }
 
-    // Publish the image.
-    publish(std::move(msg));
+    timestamp_ = node_->now();
+    std_msgs::msg::Header header;
+    header.stamp = timestamp_;
+    header.frame_id = frame_id_;
+
+    // Publish the image. shm readers get it straight from the frame; the ROS message (a full frame
+    // copy) is only built while DDS has subscribers.
+    publishShm(shm_image_pub_, bridge_.image, header);
+    if (m_pub_image_ptr->get_subscription_count() > 0)
+    {
+        sensor_msgs::msg::Image::UniquePtr msg(new sensor_msgs::msg::Image());
+        msg->header = header;
+        msg->height = bridge_.image.rows;
+        msg->width = bridge_.image.cols;
+        msg->encoding = mat_type2encoding(bridge_.image.type());
+        msg->is_bigendian = false;
+        msg->step = static_cast<sensor_msgs::msg::Image::_step_type>(bridge_.image.step);
+        msg->data.assign(bridge_.image.datastart, bridge_.image.dataend);
+        m_pub_image_ptr->publish(std::move(msg));
+    }
 
     // Fill the cam info message.
     info_.header.stamp = timestamp_;
@@ -511,10 +519,15 @@ void Capture::rectify()
     }
     cv::remap(rect_image_, rect_image_, map1_, map2_, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar());
 
-    // Update message
+    std_msgs::msg::Header header;
+    header.stamp = timestamp_;
+    header.frame_id = frame_id_;
+    // Publish rectified image, building the ROS message (a frame copy) only while DDS has subscribers
+    publishShm(shm_rect_image_pub_, rect_image_, header);
+    if (m_pub_rect_image_ptr->get_subscription_count() == 0) return;
+
     sensor_msgs::msg::Image::UniquePtr msg_image(new sensor_msgs::msg::Image());
-    msg_image->header.stamp = timestamp_;
-    msg_image->header.frame_id = frame_id_;
+    msg_image->header = header;
     msg_image->height = rect_image_.rows;
     msg_image->width = rect_image_.cols;
     msg_image->encoding = mat_type2encoding(rect_image_.type());
@@ -522,11 +535,38 @@ void Capture::rectify()
     msg_image->step = static_cast<sensor_msgs::msg::Image::_step_type>(rect_image_.step);
     msg_image->data.assign(rect_image_.datastart, rect_image_.dataend);
 
-    // Publish rectified image
     m_pub_rect_image_ptr->publish(std::move(msg_image));
 }
 
-void Capture::publish(sensor_msgs::msg::Image::UniquePtr msg) { m_pub_image_ptr->publish(std::move(msg)); }
+void Capture::publish(sensor_msgs::msg::Image::UniquePtr msg)
+{
+    // Before the ROS publish: it takes ownership of msg. Each output only publishes while it
+    // has subscribers, so a shm-only reader costs no DDS copy and a DDS-only one no shm copy.
+    publishShm(shm_image_pub_, *msg);
+    if (m_pub_image_ptr->get_subscription_count() > 0) m_pub_image_ptr->publish(std::move(msg));
+}
+
+void Capture::publishShm(std::optional<shm_ros::ImagePublisher> &writer, const cv::Mat &image,
+                         const std_msgs::msg::Header &header)
+{
+    // Skip the copy while no shm reader listens
+    if (!writer || image.empty() || writer->get_subscription_count() == 0) return;
+    writer->publish(image.datastart, image.dataend - image.datastart, image.cols, image.rows,
+                    mat_type2encoding(image.type()), image.step, header);
+}
+
+bool Capture::rectHasSubscribers() const
+{
+    return m_pub_rect_image_ptr->get_subscription_count() > 0 ||
+           (shm_rect_image_pub_ && shm_rect_image_pub_->get_subscription_count() > 0);
+}
+
+void Capture::publishShm(std::optional<shm_ros::ImagePublisher> &writer, const sensor_msgs::msg::Image &msg)
+{
+    // Skip the copy while no shm reader listens
+    if (!writer || msg.data.empty() || writer->get_subscription_count() == 0) return;
+    writer->publish(msg.data.data(), msg.data.size(), msg.width, msg.height, msg.encoding, msg.step, msg.header);
+}
 
 void Capture::suspendAutoExposureRearm()
 {
